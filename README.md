@@ -11,13 +11,14 @@ the name pip knows uses dashes (`gridlab-influx`).
 | `gridlab_textual_scada` | Textual widgets and a tabbed app for terminal SCADA UIs | `textual`, `textual-slider`, `psutil` |
 | `gridlab_influx` | `Influx`: writes InfluxDB line protocol from anywhere in a process, optionally batched on a thread | `requests`, `loguru` |
 | `gridlab_threading` | `PeriodicTask`, `ThreadedTask`, `TaskManager`: tasks on threads, started and stopped together | `loguru` |
+| `gridlab_service` | `BaseService`, `ServiceManager`: services with a lifecycle (initialize, run, cleanup), each on its own thread, and a watchdog that stops them all | `loguru` |
 
 ## Install
 
 On a development machine, editable from this clone:
 
 ```bash
-pip install -e gridlab_modbus -e gridlab_textual_scada -e gridlab_influx -e gridlab_threading
+pip install -e gridlab_modbus -e gridlab_textual_scada -e gridlab_influx -e gridlab_threading -e gridlab_service
 ```
 
 On a lab host, one package pinned to a release, without cloning:
@@ -57,9 +58,9 @@ git push origin gridlab-influx-v0.1.0
 python -m pytest gridlab_*/tests
 ```
 
-## Moving off gridlab-util's `myinfluxdb` and `mythreading`
+## Moving off gridlab-util's `myinfluxdb`, `mythreading` and `base_service`
 
-`gridlab_influx` and `gridlab_threading` replace these two modules from
+`gridlab_influx`, `gridlab_threading` and `gridlab_service` replace these modules from
 `gridlab-util/pythonlib`. The modules themselves are unchanged, so code that
 still uses them keeps working. To move a project over:
 
@@ -69,6 +70,7 @@ still uses them keeps working. To move a project over:
 | `Influx.set_connection_data_oldie_goldie(url, db, user, pw)` | `Influx.set_connection_data_v1(url, db, user, pw)` |
 | `Influx.query_ql(...)` | not carried over |
 | `from mythreading import ...` | `from gridlab_threading import ...` |
+| `from base_service import ...` | `from gridlab_service import ...` (same names, same behaviour) |
 | `MyThreadedPeriodicTask`, `MyThreadedTask`, `MyThreadedTaskLoop` | `PeriodicTask`, `ThreadedTask`, `ThreadedTaskLoop` |
 | `MyTasks` | `TaskManager` (every task registers itself) |
 | `TaskManager._kill_all()` | `TaskManager.kill_all()` |

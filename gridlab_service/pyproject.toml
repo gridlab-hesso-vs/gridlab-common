@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gridlab-service"
+dynamic = ["version"]
+description = "Services with a lifecycle, each on its own thread, and a watchdog that stops them all."
+requires-python = ">=3.10"
+dependencies = [
+  "loguru",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools_scm]
+root = ".."
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "gridlab-service-v*"]
+tag_regex = "^gridlab-service-v(?P<version>.+)$"
+fallback_version = "0.0.0"
+version_file = "src/gridlab_service/_version.py"
