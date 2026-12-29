@@ -89,7 +89,7 @@ _SENTINEL_AUTO_KEYWORDS = {"auto", "default", "sunspec", "yes", "true", "1", "y"
 class VarSpec:
     name: str
     value_type: ValueType
-    default: Any | None = None
+    default: Any | None = None          # Written by INIT_OUTPUTS_FROM_DEFAULTS. None: the register keeps the value it holds.
     unit: str | None = None
     decimal_digits: int = 0
     notes: str = ""
@@ -99,8 +99,8 @@ class VarSpec:
     sentinel: Any = None                # "Not implemented" value: None (off), a raw value, or "auto" (type-derived SunSpec sentinel). A read equal to it decodes to None instead of a number.
 
     byte_length: int | None = None      # Number of bytes (only for string types, and multiple of 2)
-    min_val: Any | None = None          # Inclusive lower bound for validation (None = unbounded)
-    max_val: Any | None = None          # Inclusive upper bound for validation (None = unbounded)
+    min_val: Any | None = None          # Inclusive lower bound (None = unbounded). For the caller to check: a write here does not.
+    max_val: Any | None = None          # Inclusive upper bound (None = unbounded), as min_val.
     offset: float = 0                   # Added after scaling: physical value = raw_value * scale_factor + offset
     word_order: WordOrder = "big"       # 32-bit integers and floats only: "big" = high word first (Modbus default), "little" = low word first
     size: int = field(init=False)       # Size of the variable (automatically calculated in post-init) - in words (16-bit registers)
@@ -291,7 +291,11 @@ class Block:
         """
         Add a variable to the block after checking storage compatibility.
         Register blocks accept numeric types, while discrete blocks accept only bit variables.
+        A name already in the block is refused: a variable's address is its position, so one
+        replaced would shift every variable after it.
         """
+        if var.name in self.var_specs:
+            raise ValueError(f"Duplicate variable name '{var.name}' in the {self.storage} block at {self.initial_address}.")
         if self.storage in ("holding_register", "input_register"):
             if var.value_type == "bit":
                 raise ValueError(f"Variable '{var.name}' of type 'bit' cannot be added to register block.")
@@ -334,14 +338,12 @@ class Block:
 
     def apply_defaults_to_local(self) -> None:
         """
-        Initialize the block value buffer from variable defaults and publish them atomically.
-        Only variables with a defined default are set.
+        Set the variables that have a default to it, atomically. The others keep their value: after
+        a read, what the device holds, so that writing the block leaves their registers as they are.
         """
-        new_values: dict[str, Any] = {}
-        for v in self.var_specs.values():
-            if v.default is not None:
-                new_values[v.name] = v.default
-        self._publish(new_values)
+        with self._lock:
+            defaults = {v.name: v.default for v in self.var_specs.values() if v.default is not None}
+            self._publish({**self.var_values, **defaults})
     
     
 
@@ -467,15 +469,17 @@ class Block:
         """
         Write the block data to the Modbus interface from the local variable values.
         """
+        _, snap = self.snapshot()
+        self._write_values(snap, slave=slave)
+
+    def _write_values(self, snap: dict[str, Any], *, slave: int) -> None:
+        """Write the whole block with the values `snap`, the local ones untouched."""
         if self._iface is None:
             raise RuntimeError("Modbus interface not assigned.")
         if self.storage not in ("holding_register", "coil"):
             raise RuntimeError(f"Cannot write to Modbus area '{self.storage}' (read-only area).")
         if self.direction != "output":
             raise RuntimeError(f"Block {self.storage} is not output; refusing to write.")
-
-        # Retrieve a current snapshot of the values to write.
-        _, snap = self.snapshot()
 
         if self.storage == "holding_register":
             # Write registers using construct
@@ -528,6 +532,11 @@ class Block:
         The registers go out through the interface's write path, so a client with
         single_register_writes sends them as FC06.
         """
+        _, snap = self.snapshot()
+        self._write_one(name, snap.get(name), slave=slave)
+
+    def _write_one(self, name: str, val: Any, *, slave: int) -> None:
+        """Write `val` to the variable `name` alone, the local value untouched."""
         if self._iface is None:
             raise RuntimeError("Modbus interface not assigned.")
         if self.storage not in ("holding_register", "coil"):
@@ -535,8 +544,6 @@ class Block:
         if self.direction != "output":
             raise RuntimeError(f"Block {self.storage} is not output; refusing to write.")
         var = self.var_specs[name]
-        _, snap = self.snapshot()
-        val = snap.get(name)
         if val is None:
             raise ValueError(f"Missing value for '{name}'.")
         address = self._addresses()[name]
@@ -629,10 +636,6 @@ class SyncStats:
     write_ok: int = 0
     write_fail: int = 0
 
-    reconnects: int = 0
-    short_reads: int = 0
-    parse_failures: int = 0
-
     consecutive_failures: int = 0
     last_error: str | None = None
     last_success_monotonic: float | None = None
@@ -672,9 +675,6 @@ class SyncStats:
             "read_fail_h": self.read_fail / h,
             "write_ok_h": self.write_ok / h,
             "write_fail_h": self.write_fail / h,
-            "reconnects_h": self.reconnects / h,
-            "short_reads_h": self.short_reads / h,
-            "parse_failures_h": self.parse_failures / h,
         }
 
     
@@ -686,9 +686,6 @@ class SyncStats:
             f"fail={self.read_fail} ({self.read_fail/h:.1f}/h) | "
             f"write ok={self.write_ok} ({self.write_ok/h:.1f}/h) "
             f"fail={self.write_fail} ({self.write_fail/h:.1f}/h) | "
-            f"reconnects={self.reconnects} ({self.reconnects/h:.2f}/h) | "
-            f"short_reads={self.short_reads} ({self.short_reads/h:.2f}/h) | "
-            f"parse_failures={self.parse_failures} ({self.parse_failures/h:.2f}/h) | "
             f"consecutive_failures={self.consecutive_failures} | "
             f"last_error={self.last_error}"
         )
@@ -869,15 +866,16 @@ class ModbusData:
         """
         Set the value of a variable by name across all OUTPUT blocks.
 
-        If write_now is True, the method will write the value to the Modbus interface
-        immediately after setting it, otherwise one must call sync_write() to push the changes.
+        If write_now is True, its block is written to the Modbus interface with the new value,
+        which is kept only when that write succeeds; otherwise one must call sync_write() to push
+        the changes.
         """
         for block in self.blocks:
             if block.direction == "output":
                 if name in block.var_specs:
-                    block.set_value(name, value)
                     if write_now:
-                        block.sync_write(slave=slave)
+                        block._write_values({**block.snapshot()[1], name: value}, slave=slave)
+                    block.set_value(name, value)
                     return
         raise KeyError(name)
     
@@ -888,16 +886,17 @@ class ModbusData:
 
         Unlike set_var_value(..., write_now=True), which rewrites its whole block from
         the local values, the block's other registers are left untouched: safe on maps
-        whose contiguous command registers must not be written together.
+        whose contiguous command registers must not be written together. The local value
+        changes only when the write succeeds: a refused or unanswered one leaves it as it was.
         """
         for block in self.blocks:
             if block.direction == "output" and name in block.var_specs:
-                block.set_value(name, value)
                 try:
-                    block.write_var(name, slave=slave)
+                    block._write_one(name, value, slave=slave)
                 except Exception as e:
                     self.stats.note_write_failure(e)
                     raise
+                block.set_value(name, value)
                 self.stats.note_write_success()
                 return
         raise KeyError(name)
@@ -980,7 +979,8 @@ class ModbusData:
         Modes:
         - READ_INPUTS: read input-direction blocks only.
         - READ_INPUTS_AND_OUTPUTS: read all blocks (including outputs) without writing.
-        - INIT_OUTPUTS_FROM_DEFAULTS: read all blocks, then write output blocks using defaults.
+        - INIT_OUTPUTS_FROM_DEFAULTS: read all blocks, then write output blocks using defaults
+          (a variable without one is written back as read).
         """
         if self._iface is None:
             raise RuntimeError("Modbus interface not configured/attached.")
@@ -1112,37 +1112,3 @@ class ModbusData:
 def format_modbus_values(data: 'ModbusData', *, direction: str = '*', title: str | None = None, names: list[str] | None = None) -> str:
     """Standalone wrapper around ModbusData.format_values — useful when a plain function call is preferred."""
     return data.format_values(direction=direction, title=title, names=names)
-
-
-if __name__ == '__main__':
-
-    #raise ModbusReadingFailed("Demo disabled for now.")
-
-    IP_ADDRESS = "0.0.0.0"
-    PORT = 502
-
-    modbus_client = ModbusTCPClient(host=IP_ADDRESS, port=PORT)
-    modbus_client.open()
-
-    block = Block(storage="holding_register", direction="output", initial_address=0)
-
-    block.add_var(VarSpec(name="0", value_type="float", unit="V", default=10))
-    block.add_var(VarSpec(name="1", value_type="float", unit="V", default=20))
-    block.add_var(VarSpec(name="2", value_type="float", unit="V", default=30))
-    block.add_var(VarSpec(name="3", value_type="float", unit="V", default=40))
-    block.add_var(VarSpec(name="4", value_type="float", unit="V", default=50))
-    block.add_var(VarSpec(name="5", value_type="float", unit="V", default=60))
-    block.add_var(VarSpec(name="6", value_type="float", unit="V", default=70))
-    block.add_var(VarSpec(name="7", value_type="float", unit="V", default=80))
-    block.add_var(VarSpec(name="device_name", value_type="string",byte_length=16,default="GRIDLAB"))
-
-
-    
-    block.assign_modbus_interface(modbus_client)
-    block.initialize_outputs()
-
-    #block.sync_read(slave=0
-
-    print(block.var_values)
-    modbus_client.close()
-

@@ -18,12 +18,12 @@ with real Modbus devices or simulators.
 
 import asyncio
 import logging
-import sys
 import threading
+from contextlib import suppress
 from pymodbus.server import ModbusTcpServer
 from pymodbus.constants import ExcCodes
 from pymodbus.datastore import ModbusServerContext
-from pymodbus.exceptions import NoSuchIdException
+from pymodbus.exceptions import ConnectionException, ModbusIOException, NoSuchIdException
 from pymodbus.client import ModbusTcpClient
 import time
 from dataclasses import dataclass
@@ -70,19 +70,35 @@ _MODBUS_EXCEPTION_CODES = {
 }
 
 
+def _where(address: int, count: int | None, slave: int) -> str:
+    return f"address={address}" + (f", count={count}" if count is not None else "") + f", slave={slave}"
+
+
 def _fail_detail(response, *, address: int, slave: int, count: int | None = None) -> str:
     """
     Human-readable cause for a failed pymodbus response: the Modbus exception code
     and its name (e.g. '2 (IllegalDataAddress)') when present, or 'no response' on
     timeout/connection loss. Saves callers from a bare 'failed' with no cause.
     """
-    where = f"address={address}" + (f", count={count}" if count is not None else "") + f", slave={slave}"
+    where = _where(address, count, slave)
     if response is None:
         return f"{where}: no response (timeout / connection lost)"
     code = getattr(response, "exception_code", None)
     if code is not None:
         return f"{where}: exception_code={code} ({_MODBUS_EXCEPTION_CODES.get(code, 'Unknown')})"
     return f"{where}: {response!r}"
+
+
+def _request(failure: type[_ModbusFailure], what: str, call, *, address: int, slave: int, count: int | None = None):
+    """
+    The answer of one pymodbus request, `call()`. A device that does not answer, or a connection
+    that cannot be made, is a `failure` like any other failed request: pymodbus raises its own
+    exceptions there, kept as the cause and quoted in the message.
+    """
+    try:
+        return call()
+    except (ModbusIOException, ConnectionException) as exc:
+        raise failure(f"{what} failed — {_where(address, count, slave)}: {exc}") from exc
 
 
 def _exception_code(response) -> int | None:
@@ -167,7 +183,10 @@ class ModbusTCPClient(ModbusInterface):
     # Writing functions
     # ----------------------------------
     def write_holding_register(self, address: int, value: int, slave: int = 0) -> None:
-        response = self._client.write_register(address, value, device_id=slave)
+        response = _request(
+            ModbusWritingFailed, "write_holding_register",
+            lambda: self._client.write_register(address, value, device_id=slave),
+            address=address, slave=slave)
         if response is None or response.isError():
             raise ModbusWritingFailed(
                 f"write_holding_register failed — {_fail_detail(response, address=address, slave=slave)}",
@@ -179,7 +198,10 @@ class ModbusTCPClient(ModbusInterface):
             for offset, value in enumerate(values):
                 self.write_holding_register(address + offset, value, slave=slave)
             return
-        response = self._client.write_registers(address, values, device_id=slave)
+        response = _request(
+            ModbusWritingFailed, "write_holding_registers",
+            lambda: self._client.write_registers(address, values, device_id=slave),
+            address=address, count=len(values), slave=slave)
         if response is None or response.isError():
             raise ModbusWritingFailed(
                 f"write_holding_registers failed — {_fail_detail(response, address=address, count=len(values), slave=slave)}",
@@ -188,7 +210,10 @@ class ModbusTCPClient(ModbusInterface):
 
 
     def write_coils(self, address: int, values: list[bool], slave: int = 0) -> bool:
-        response = self._client.write_coils(address, values, device_id=slave)
+        response = _request(
+            ModbusWritingFailed, "write_coils",
+            lambda: self._client.write_coils(address, values, device_id=slave),
+            address=address, count=len(values), slave=slave)
         if response is None or response.isError():
             raise ModbusWritingFailed(
                 f"write_coils failed — {_fail_detail(response, address=address, count=len(values), slave=slave)}",
@@ -200,7 +225,10 @@ class ModbusTCPClient(ModbusInterface):
     # Reading functions
     # ----------------------------------
     def read_holding_registers(self, address: int, count: int, slave: int = 0) -> list[int]:
-        response = self._client.read_holding_registers(address, count=count, device_id=slave)
+        response = _request(
+            ModbusReadingFailed, "read_holding_registers",
+            lambda: self._client.read_holding_registers(address, count=count, device_id=slave),
+            address=address, count=count, slave=slave)
         if not response or response.isError() or response.registers is None:
             raise ModbusReadingFailed(
                 f"read_holding_registers failed — {_fail_detail(response, address=address, count=count, slave=slave)}",
@@ -209,7 +237,10 @@ class ModbusTCPClient(ModbusInterface):
         return _complete_reply(list(response.registers), "read_holding_registers", address=address, count=count, slave=slave)
 
     def read_input_registers(self, address: int, count: int, slave: int = 0) -> list[int]:
-        response = self._client.read_input_registers(address, count=count, device_id=slave)
+        response = _request(
+            ModbusReadingFailed, "read_input_registers",
+            lambda: self._client.read_input_registers(address, count=count, device_id=slave),
+            address=address, count=count, slave=slave)
         if not response or response.isError() or response.registers is None:
             raise ModbusReadingFailed(
                 f"read_input_registers failed — {_fail_detail(response, address=address, count=count, slave=slave)}",
@@ -218,7 +249,10 @@ class ModbusTCPClient(ModbusInterface):
         return _complete_reply(list(response.registers), "read_input_registers", address=address, count=count, slave=slave)
 
     def read_coils(self, address: int, count: int, slave: int = 0) -> list[bool]:
-        response = self._client.read_coils(address, count=count, device_id=slave)
+        response = _request(
+            ModbusReadingFailed, "read_coils",
+            lambda: self._client.read_coils(address, count=count, device_id=slave),
+            address=address, count=count, slave=slave)
         if not response or response.isError() or response.bits is None:
             raise ModbusReadingFailed(
                 f"read_coils failed — {_fail_detail(response, address=address, count=count, slave=slave)}",
@@ -230,7 +264,10 @@ class ModbusTCPClient(ModbusInterface):
 
 
     def read_discrete_inputs(self, address: int, count: int, slave: int = 0) -> list[bool]:
-        response = self._client.read_discrete_inputs(address, count=count, device_id=slave)
+        response = _request(
+            ModbusReadingFailed, "read_discrete_inputs",
+            lambda: self._client.read_discrete_inputs(address, count=count, device_id=slave),
+            address=address, count=count, slave=slave)
         if not response or response.isError() or response.bits is None:
             raise ModbusReadingFailed(
                 f"read_discrete_inputs failed — {_fail_detail(response, address=address, count=count, slave=slave)}",
@@ -307,26 +344,46 @@ class ModbusTCPServer(ModbusInterface):
         self._store = _RegisterStore(list(range(1, self.units + 1)) if self.units > 1 else None)
         self._server: ModbusTcpServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._created = threading.Event()
+        self._started = threading.Event()              # listening, or failed to (_start_error)
+        self._start_error: BaseException | None = None
 
     async def _serve(self) -> None:
+        server = ModbusTcpServer(self._store, address=(self.host, self.port))
         try:
-            self._server = ModbusTcpServer(self._store, address=(self.host, self.port))
-            self._loop = asyncio.get_running_loop()
-        finally:
-            self._created.set()
-        await self._server.serve_forever()
+            await server.serve_forever(background=True)     # returns once the port is open
+        except RuntimeError as exc:
+            raise RuntimeError(f"Modbus server cannot listen on {self.host}:{self.port} "
+                               "(port already in use, or not allowed?)") from exc
+        self._server, self._loop = server, asyncio.get_running_loop()
+        self._started.set()
+        with suppress(asyncio.CancelledError):
+            await server.serving
+
+    def _serve_in_thread(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:
+            if self._started.is_set():
+                raise
+            self._start_error = exc                         # start() raises it, in the caller's thread
+            self._started.set()
 
     def start(self):
         """
         Start the server in either a blocking or non-blocking manner based on the `blocking` attribute.
-        Non-blocking returns once the server exists (its port may still be opening).
+        Non-blocking returns once the server accepts connections. A port that cannot be opened is a
+        RuntimeError naming it, either way.
         """
         if self.blocking:
             asyncio.run(self._serve())
-        else:
-            threading.Thread(target=lambda: asyncio.run(self._serve()), daemon=True).start()
-            self._created.wait(timeout=5)
+            return
+        self._started.clear()
+        self._start_error = None
+        threading.Thread(target=self._serve_in_thread, daemon=True).start()
+        if not self._started.wait(timeout=5):
+            raise RuntimeError(f"Modbus server on {self.host}:{self.port} did not start within 5 s")
+        if self._start_error is not None:
+            raise self._start_error
 
     def stop(self):
         """
@@ -347,9 +404,9 @@ class ModbusTCPServer(ModbusInterface):
         """
         Run the server in a blocking manner and wait for a keyboard interrupt to stop it.
         """
+        self.blocking = False
+        self.start()
         try:
-            self.blocking = False
-            self.start()
             print(f"Modbus server running on {self.host}:{self.port} (units={self.units})")
             while True:
                 time.sleep(1)
@@ -391,61 +448,3 @@ class ModbusTCPServer(ModbusInterface):
 
     def read_discrete_inputs(self, address: int, count: int, slave: int = 0) -> list[bool]:
         return self._store.get(slave, 2, address, count)
-    
-
-
-def debug_tests():
-    
-    client = ModbusTCPClient(host="0.0.0.0", port=5020)
-    server.start()
-    v = server._context[0].setValues(1, 0, [1])
-    print(v)
-    try:
-        while True:
-            print(client.read_coils(0, 2))
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        print("Shutting down due to keyboard interrupt...")
-    finally:
-        server.stop()
-    
-    sys.exit(0)
-
-
-
-if __name__ == "__main__":    
-    """ Demonstrate functionalities of this class. """
-
-
-    host = "10.100.0.20"
-    port = 5020
-
-    """    
-    server = ModbusTCPServer(host=host, port=port, blocking=False)
-    server.start()
-
-    server.write_coils(0, [True, False, True], slave=0)
-    server.write_holding_registers(10, [123, 456], slave=0)
-    server.write_input_registers(20, [789, 1011], slave=0)
-    server.write_discrete_inputs(30, [False, True, False], slave=0)
-    """
-
-    host = "10.100.0.20"
-    port = 8020
-
-    client = ModbusTCPClient(host=host, port=port)
-    client.open()
-    
-    print(client.read_holding_registers(40070, 1, slave=0))
-    client.close()
-
-    try :
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("Shutting down due to keyboard interrupt...")
-    finally:
-        server.close()
-        print("Server stopped. Exiting.")
-    
-

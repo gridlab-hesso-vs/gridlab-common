@@ -7,7 +7,7 @@ the name pip knows uses dashes (`gridlab-influx`).
 
 | Package | What it is | Runtime dependencies |
 |---|---|---|
-| `gridlab_modbus` | Modbus TCP client/server, register data model, Excel register maps | `pymodbus`, `construct`, `pandas`, `openpyxl` |
+| `gridlab_modbus` | Modbus TCP client/server, register data model, Excel register maps | `pymodbus`, `construct`, `openpyxl`, `loguru` |
 | `gridlab_textual_scada` | Textual widgets and a tabbed app for terminal SCADA UIs | `textual`, `textual-slider`, `psutil` |
 | `gridlab_influx` | `Influx`: writes InfluxDB line protocol from anywhere in a process, optionally batched on a thread | `requests`, `loguru` |
 | `gridlab_threading` | `PeriodicTask`, `ThreadedTask`, `TaskManager`: tasks on threads, started and stopped together | `loguru` |

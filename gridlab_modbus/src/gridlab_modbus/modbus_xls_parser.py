@@ -46,13 +46,27 @@ a 32-bit integer or float: 'big' is the Modbus convention (high word at the lowe
 address), 'little' the word-swapped layout some devices use (low word first).
 
 
+Blank cells: 'Decimal digits' left blank keeps the register's resolution (the decimals
+of its scale factor and offset; 6 for a float or a value with a 'Scale ref'). 'Default
+value' left blank means no default: initializing the outputs from their defaults leaves
+such a register at the value it holds.
+
+'Size (bytes)' is optional and not read, the type gives the size. 'Min value' and 'Max
+value' are carried on the VarSpec for the caller to check. The 'string' type exists in
+the model (VarSpec) but not in a spreadsheet.
+
+
 The main function is `parse_modbusdata_from_xls`.
 
 Fabrizio Sossan
 """
 
-import pandas as pd
-from typing import get_args
+from decimal import Decimal
+from os import PathLike
+from typing import Any, get_args
+
+from openpyxl import load_workbook
+
 from .modbus_data_model import ModbusData, ModbusArea, VarSpec, ValueTypeToConstruct, Block
 
 
@@ -69,14 +83,14 @@ warnings.filterwarnings(
 SHEETS = {
     "holding_register": {
         "sheet": "holding registers",
-        "cols": ["Address", "Name", "Direction", "Type", "Size (bytes)", "Scale factor", "Unit",
+        "cols": ["Address", "Name", "Direction", "Type", "Scale factor", "Unit",
                  "Default value", "Min value", "Max value", "Decimal digits", "Notes"],
         "kind": "register",
         "has_direction": True,
     },
     "input_register": {
         "sheet": "input registers",
-        "cols": ["Address", "Name", "Type", "Size (bytes)", "Scale factor", "Unit",
+        "cols": ["Address", "Name", "Type", "Scale factor", "Unit",
                  "Default value", "Min value", "Max value", "Decimal digits", "Notes"],
         "kind": "register",
         "has_direction": False,
@@ -100,8 +114,8 @@ SHEETS = {
 # them stay valid. 'Periodic' maps to Block.periodic (refresh cadence); 'Scale ref'
 # and 'Scale mode' map to VarSpec dynamic scaling (register-supplied scale factor);
 # 'Sentinel' maps to VarSpec.sentinel ("not implemented" handling); 'Offset' and
-# 'Word order' map to VarSpec.offset and VarSpec.word_order.
-OPTIONAL_COLS = {"Periodic", "Scale ref", "Scale mode", "Sentinel", "Offset", "Word order"}
+# 'Word order' map to VarSpec.offset and VarSpec.word_order. 'Size (bytes)' is not read.
+OPTIONAL_COLS = {"Size (bytes)", "Periodic", "Scale ref", "Scale mode", "Sentinel", "Offset", "Word order"}
 
 # Spreadsheet cell values accepted for the optional 'Sentinel' column.
 _SENTINEL_AUTO = {"auto", "default", "sunspec", "yes", "true", "1", "y"}
@@ -125,7 +139,7 @@ def _coerce_periodic(value) -> bool:
     Coerce a spreadsheet 'Periodic' cell to a bool. Blank/missing defaults to True
     (block synced every cycle); recognized one-shot values map to False.
     """
-    if pd.isna(value):
+    if value is None:
         return True
     if isinstance(value, bool):
         return value
@@ -143,7 +157,7 @@ def _coerce_periodic(value) -> bool:
 
 def _coerce_scale_ref(value) -> str | None:
     """Coerce a spreadsheet 'Scale ref' cell to a variable name or None (blank)."""
-    if value is None or pd.isna(value):
+    if value is None:
         return None
     s = str(value).strip()
     return s if s else None
@@ -151,7 +165,7 @@ def _coerce_scale_ref(value) -> str | None:
 
 def _coerce_scale_mode(value) -> str:
     """Coerce a spreadsheet 'Scale mode' cell to 'exponent' (default) or 'factor'."""
-    if pd.isna(value):
+    if value is None:
         return "exponent"
     s = str(value).strip().lower()
     if s == "" or s in _SCALE_MODE_EXP:
@@ -167,7 +181,7 @@ def _coerce_sentinel(value):
     'auto'/keyword -> 'auto' (VarSpec resolves it to the type-derived SunSpec
     sentinel); an explicit number (e.g. 32767 or 0xFFFF) -> that raw value.
     """
-    if value is None or pd.isna(value):
+    if value is None:
         return None
     if isinstance(value, bool):
         return "auto" if value else None
@@ -188,7 +202,7 @@ def _coerce_sentinel(value):
 
 def _coerce_offset(value) -> float:
     """Coerce a spreadsheet 'Offset' cell to a number (blank = 0)."""
-    if value is None or pd.isna(value):
+    if value is None:
         return 0
     if isinstance(value, bool):
         raise ValueError(f"Unrecognized 'Offset' value: {value!r} (use a number).")
@@ -205,7 +219,7 @@ def _coerce_offset(value) -> float:
 
 def _coerce_word_order(value) -> str:
     """Coerce a spreadsheet 'Word order' cell to 'big' (default: high word first) or 'little' (low word first)."""
-    if value is None or pd.isna(value):
+    if value is None:
         return "big"
     s = str(value).strip().lower()
     if s == "" or s in _WORD_ORDER_BIG:
@@ -215,10 +229,90 @@ def _coerce_word_order(value) -> str:
     raise ValueError(f"Unrecognized 'Word order' value: {value!r} (use 'big' or 'little').")
 
 
-def parse_modbus_area_from_xls(xls_filename: str, area: ModbusArea, *, invert_rw: bool = False, register_offset: int = 0) -> pd.DataFrame:
+# Text cells that mean a blank one.
+_BLANK_TEXT = {"", "#N/A", "#NA", "<NA>", "N/A", "NA", "n/a", "NaN", "nan", "NULL", "null", "None"}
+
+# Columns of numbers. Text that spells a number ("0.1") is taken as one there.
+_NUMERIC_COLS = {"Address", "Scale factor", "Default value", "Min value", "Max value", "Decimal digits", "Offset", "Sentinel"}
+
+# Decimals kept when 'Decimal digits' is blank and the scale factor does not tell them.
+_DEFAULT_DECIMALS = 6
+
+
+def _cell_value(cell) -> Any:
+    """A cell's value: None when blank or an Excel error, an int for a whole number (Excel stores 5 as 5.0)."""
+    value = cell.value
+    if value is None or cell.data_type == "e" or (isinstance(value, str) and value in _BLANK_TEXT):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _as_numbers(values: list) -> list:
     """
-    Parse one Modbus area definition sheet from an excel file and return it as a dataframe.
-    Parameters of the dataframe are adjusted/normalized to ensure consistency.
+    A column of numbers with one type throughout: ints when every cell holds a whole number,
+    floats when one does not or is blank (blanks stay None). So a register's decoded value has
+    the same type whichever row it is on. A column holding anything else is left as it is.
+    """
+    numbers = []
+    for value in values:
+        if isinstance(value, bool):
+            return values
+        if isinstance(value, str):
+            try:
+                value = float(value) if any(c in value for c in ".eE") else int(value)
+            except ValueError:
+                return values
+        if value is not None and not isinstance(value, (int, float)):
+            return values
+        numbers.append(value)
+    if all(isinstance(value, int) for value in numbers):
+        return numbers
+    return [None if value is None else float(value) for value in numbers]
+
+
+def _read_sheet(xls_filename: str | PathLike, sheet: str) -> tuple[list, list[dict[str, Any]]]:
+    """The column names (first row) and the rows of a worksheet, as {column: value}, a blank cell None."""
+    book = load_workbook(xls_filename, read_only=True, data_only=True, keep_links=False)
+    try:
+        if sheet not in book.sheetnames:
+            raise ValueError(f"Worksheet named '{sheet}' not found in '{xls_filename}'.")
+        worksheet = book[sheet]
+        worksheet.reset_dimensions()    # some writers store a wrong extent, which read-only mode would trust
+        table = [[_cell_value(cell) for cell in row] for row in worksheet.iter_rows()]
+    finally:
+        book.close()
+
+    for row in table:                   # cells formatted but empty, past the last one filled in
+        while row and row[-1] is None:
+            row.pop()
+    while table and not table[-1]:
+        table.pop()
+    width = max((len(row) for row in table), default=0)
+    if width == 0:
+        return [], []
+    header, *body = [row + [None] * (width - len(row)) for row in table]
+    columns = [list(column) for column in zip(*body)] if body else [[] for _ in header]
+    columns = [_as_numbers(column) if name in _NUMERIC_COLS else column for name, column in zip(header, columns)]
+    return header, [dict(zip(header, row)) for row in zip(*columns)]
+
+
+def _decimals(row: dict[str, Any]) -> int:
+    """The decimals a register's value is rounded to: its 'Decimal digits', or when blank those its resolution needs."""
+    if row["Decimal digits"] is not None:
+        return int(row["Decimal digits"])
+    if row["Type"] == "float" or _coerce_scale_ref(row.get("Scale ref")) is not None:
+        return _DEFAULT_DECIMALS
+    steps = (row["Scale factor"], _coerce_offset(row.get("Offset")))
+    return max(max(0, -Decimal(str(step)).normalize().as_tuple().exponent) for step in steps if step is not None)
+
+
+def parse_modbus_area_from_xls(xls_filename: str | PathLike, area: ModbusArea, *, invert_rw: bool = False,
+                               register_offset: int = 0) -> list[dict[str, Any]]:
+    """
+    Parse one Modbus area definition sheet from an excel file: one {column: value} per
+    named row, in address order, normalized (types, sizes, decimals, addresses filled in).
     """
     cfg = SHEETS[area]
     sheet = cfg["sheet"]
@@ -227,27 +321,17 @@ def parse_modbus_area_from_xls(xls_filename: str, area: ModbusArea, *, invert_rw
     # --------------------------------
     # Validation: ensure that excel file has the expected columns in the expected order, and no extra unnamed columns.
     # --------------------------------
+    actual_cols, rows = _read_sheet(xls_filename, sheet)
 
-    # Read only the header row; pandas will infer the columns from it.
-    header_df = pd.read_excel(
-        xls_filename,
-        sheet_name=sheet,
-        nrows=0,  # header only
-        engine=None,  # let pandas pick
-    )
-    actual_cols = list(header_df.columns)
-
-    # Normalize possible oddities like "Unnamed: x"
-    unnamed = [c for c in actual_cols if isinstance(c, str) and c.startswith("Unnamed:")]
+    unnamed = [i + 1 for i, c in enumerate(actual_cols) if c is None]
     if unnamed:
         raise ValueError(
             f"Sheet '{sheet}' in '{xls_filename}' contains unnamed columns: {unnamed}. "
             f"Please remove extra empty columns."
         )
 
-    # 'Periodic' is an optional column (default True). The required columns must
-    # still match exactly (including order); the optional column may appear anywhere.
-    present_optional = [c for c in actual_cols if c in OPTIONAL_COLS]
+    # The required columns must match exactly (including order); the optional
+    # ones may appear anywhere.
     required_actual = [c for c in actual_cols if c not in OPTIONAL_COLS]
 
     if required_actual != expected_cols:
@@ -266,79 +350,47 @@ def parse_modbus_area_from_xls(xls_filename: str, area: ModbusArea, *, invert_rw
             msg += f"Extra columns:   {extra}\n"
 
         # Detect “same set but different order”
-        if not missing and not extra and set(required_actual) == set(expected_cols):
+        if not missing and not extra and len(required_actual) == len(expected_cols):
             msg += "Columns are correct but the order is wrong.\n"
 
         raise ValueError(msg)
 
-
-    # Now read the file (include the optional 'Periodic' column when present)
-    df = pd.read_excel(xls_filename, sheet_name=sheet, usecols=expected_cols + present_optional)
-
     # Drop unnamed rows
-    df = df.dropna(subset=["Name"])
-    df = df[df["Name"].astype(str).str.strip() != ""]
+    rows = [row for row in rows if row["Name"] is not None and str(row["Name"]).strip() != ""]
 
-    # Normalize the optional 'Periodic' column to bool (default True when absent/blank)
-    if "Periodic" in df.columns:
-        df["Periodic"] = df["Periodic"].map(_coerce_periodic)
-    else:
-        df["Periodic"] = True
+    next_address = 0
+    names = set()
+    for row in rows:
+        name = row["Name"]
+        if name in names:
+            raise ValueError(f"Duplicate variable name '{name}' in sheet '{sheet}'.")
+        names.add(name)
 
-    if df.empty:
-        return df
+        row["Periodic"] = _coerce_periodic(row.get("Periodic"))
+        if cfg["has_direction"] and invert_rw:
+            row["Direction"] = {"R": "W", "W": "R"}.get(row["Direction"], row["Direction"])
 
-    if cfg["has_direction"] and invert_rw:
-        df["Direction"] = df["Direction"].replace({"R": "W", "W": "R"})
-
-    
-    # Register normalization
-    if cfg["kind"] == "register":
-        df["Type"] = df["Type"].astype(str).str.lower()
-        #df.loc[df["Type"] != "float", "Decimal digits"] = 0
-        df["Decimal digits"] = df["Decimal digits"].fillna(0).astype(int)
-
-    # Size assignment
-    if cfg["kind"] == "register":
-        sizes = []
-        for _, row in df.iterrows():
-            t = str(row["Type"]).lower()
+        # Type, size (in registers, or bits) and decimals
+        size = 1
+        if cfg["kind"] == "register":
+            t = row["Type"] = str(row["Type"]).lower()
             if t == "array":
                 raise NotImplementedError("Array types are not currently supported. Please specify individual registers for each array element.")
-                #if pd.isna(row["Size"]) or int(row["Size"]) <= 0:
-                #    raise ValueError(f"Size must be specified for array '{row['Name']}'.")
-                #sizes.append(int(row["Size"]))
-            else:
-                if t not in ValueTypeToConstruct:
-                    name = row["Name"]
-                    raise ValueError(f"Unsupported register type '{t}' for variable '{name}' in sheet '{sheet}'.")
-                construct_type = ValueTypeToConstruct[t]
-                sizes.append(construct_type.sizeof() // 2)
-        df["Size"] = sizes
-    else:
-        df["Size"] = 1
-    df["Size"] = df["Size"].astype(int)
+            if t not in ValueTypeToConstruct:
+                raise ValueError(f"Unsupported register type '{t}' for variable '{name}' in sheet '{sheet}'.")
+            size = ValueTypeToConstruct[t].sizeof() // 2
+            row["Decimal digits"] = _decimals(row)
+        row["Size"] = size
 
-    # Address sanity check (ensure no overlaps)
-    current_address = 0
-    for idx, row in df.iterrows():
-        if pd.isna(row["Address"]):
-            df.at[idx, "Address"] = current_address
-        else:
-            addr = int(row["Address"])
-            if addr < current_address:
-                raise ValueError(f"Address {addr} must be >= {current_address}.")
-            current_address = addr
+        # Address: a blank one follows the row before; no overlaps
+        address = next_address if row["Address"] is None else int(row["Address"])
+        if address < next_address:
+            raise ValueError(f"Address {address} of '{name}' in sheet '{sheet}' must be >= {next_address}: "
+                             "it overlaps the row before, or the rows are not in address order.")
+        next_address = address + size
+        row["Address"] = address + register_offset
 
-        current_address += int(row["Size"])
-    
-    # Apply register offset
-    if register_offset != 0:
-        df["Address"] += register_offset
-
-    return df
-
-
+    return rows
 
 
 RW_TO_DIR = {"R": "input", "W": "output"}
@@ -350,156 +402,61 @@ FILLER = {
 }
 
 
-def add_register_var(
-    block,
-    *,
-    var_type: str,
-    name: str,
-    default_value,
-    dec: int,
-    unit: str,
-    scale_factor: float = 1.0,
-    scale_ref: str | None = None,
-    scale_mode: str = "exponent",
-    sentinel=None,
-    min_val=None,
-    max_val=None,
-    notes: str | None = None,
-    offset: float = 0,
-    word_order: str = "big",
-) -> None:
-    vt = str(var_type).lower()
-    if vt == "array":
-        raise NotImplementedError("Array type is not implemented yet.")
-
-    block.add_var(
-        VarSpec(
-            name=name,
-            value_type=vt,              # e.g. "uint16", "float", ...
-            unit=unit,
-            decimal_digits=dec,
-            default=default_value,
-            scale_factor=scale_factor,
-            scale_ref=scale_ref,
-            scale_mode=scale_mode,
-            sentinel=sentinel,
-            min_val=min_val,
-            max_val=max_val,
-            offset=offset,
-            word_order=word_order,
-            notes=notes if notes is not None else "",
-        )
-    )
-
-
-
-def create_blocks_from_df(df: pd.DataFrame, area: ModbusArea, fill_gaps: bool = True) -> list:
-    if len(df) == 0:
-        return []
-
+def create_blocks_from_rows(rows: list[dict[str, Any]], area: ModbusArea, fill_gaps: bool = True) -> list[Block]:
+    """The blocks of one area, from the rows of parse_modbus_area_from_xls: one per run of rows sharing direction and Periodic."""
     cfg = SHEETS[area]
-    df = df.sort_values("Address")
 
-    blocks = []
+    blocks: list[Block] = []
     current_block = None
-    current_direction = None
-    current_periodic = None
     current_address = None
 
-    for _, row in df.iterrows():
-        addr = int(row["Address"])
-        name = row["Name"]
-        notes = row.get("Notes", None)
+    for row in rows:
+        addr, name = row["Address"], row["Name"]
+        direction = RW_TO_DIR[row["Direction"]] if cfg["has_direction"] else "input"
 
-        default_value = row.get("Default value", 0)
-        if pd.isna(default_value):
-            default_value = 0
-
-        if cfg["has_direction"]:
-            direction = RW_TO_DIR[row["Direction"]]
-        else:
-            direction = "input"
-
-        periodic = bool(row.get("Periodic", True))
-
-        make_new_block = (
+        if (
             current_block is None
-            or direction != current_direction
-            or periodic != current_periodic
+            or direction != current_block.direction
+            or row["Periodic"] != current_block.periodic
             or (not fill_gaps and current_address < addr)
-        )
-
-        if make_new_block:
-            if current_block is not None:
-                blocks.append(current_block)
-
-            current_block = Block(storage=area, initial_address=addr, direction=direction, periodic=periodic)
-            current_direction = direction
-            current_periodic = periodic
+        ):
+            current_block = Block(storage=area, initial_address=addr, direction=direction, periodic=row["Periodic"])
+            blocks.append(current_block)
             current_address = addr
 
-        while fill_gaps and current_address < addr:
+        while current_address < addr:   # only with fill_gaps: a gap starts a new block otherwise
             FILLER[area](current_block, current_address)
             current_address += 1
 
         if cfg["kind"] == "register":
-            var_type = str(row["Type"]).lower()
-            dec = int(row.get("Decimal digits", 0))
-            unit = row.get("Unit", "-")
-            if pd.isna(unit):
-                unit = "-"
-
-            scale_factor = row.get("Scale factor", 1)
-            if pd.isna(scale_factor):
-                scale_factor = 1
-
-            scale_ref = _coerce_scale_ref(row.get("Scale ref", None))
-            scale_mode = _coerce_scale_mode(row.get("Scale mode", None))
-            sentinel = _coerce_sentinel(row.get("Sentinel", None))
-            offset = _coerce_offset(row.get("Offset", None))
-            word_order = _coerce_word_order(row.get("Word order", None))
-
-            min_val = row.get("Min value", None)
-            if pd.isna(min_val):
-                min_val = None
-            max_val = row.get("Max value", None)
-            if pd.isna(max_val):
-                max_val = None
-
-            row_notes = notes if not (notes is None or pd.isna(notes)) else None
-
-            add_register_var(
-                current_block,
-                var_type=var_type,
+            current_block.add_var(VarSpec(
                 name=name,
-                default_value=default_value,
-                dec=dec,
-                unit=unit,
-                scale_factor=scale_factor,
-                scale_ref=scale_ref,
-                scale_mode=scale_mode,
-                sentinel=sentinel,
-                min_val=min_val,
-                max_val=max_val,
-                offset=offset,
-                word_order=word_order,
-                notes=row_notes,
-            )
+                value_type=row["Type"],
+                default=row["Default value"],
+                unit="-" if row["Unit"] is None else row["Unit"],
+                decimal_digits=row["Decimal digits"],
+                notes="" if row["Notes"] is None else row["Notes"],
+                scale_factor=1 if row["Scale factor"] is None else row["Scale factor"],
+                scale_ref=_coerce_scale_ref(row.get("Scale ref")),
+                scale_mode=_coerce_scale_mode(row.get("Scale mode")),
+                sentinel=_coerce_sentinel(row.get("Sentinel")),
+                min_val=row["Min value"],
+                max_val=row["Max value"],
+                offset=_coerce_offset(row.get("Offset")),
+                word_order=_coerce_word_order(row.get("Word order")),
+            ))
         else:
-            current_block.add_bool(name, init_val=bool(default_value), address=addr, notes=notes)
+            default = row["Default value"]
+            current_block.add_var(VarSpec(name=name, value_type="bit", default=None if default is None else bool(default),
+                                          notes=row["Notes"] if isinstance(row["Notes"], str) else ""))
 
-        current_address = addr + int(row["Size"])
-
-    if current_block is not None:
-        blocks.append(current_block)
+        current_address = addr + row["Size"]
 
     return blocks
 
 
-
-
 def parse_modbusdata_from_xls(
-        fname: str,
+        fname: str | PathLike,
         fill_gaps: bool = False,
         invert_rw: bool = False,
         register_offset: int = 0,
@@ -534,20 +491,7 @@ def parse_modbusdata_from_xls(
 
     data = ModbusData()
     for modbus_area in get_args(ModbusArea):
-        df = parse_modbus_area_from_xls(fname, modbus_area, invert_rw=invert_rw, register_offset=register_offset)
-        for block in create_blocks_from_df(df, modbus_area, fill_gaps):
+        rows = parse_modbus_area_from_xls(fname, modbus_area, invert_rw=invert_rw, register_offset=register_offset)
+        for block in create_blocks_from_rows(rows, modbus_area, fill_gaps):
             data.add_block(block)
     return data
-
-
-
-
-if __name__ == "__main__":
-
-    """
-    Small demonstration of this module functionality.
-    """
-
-    sicam_xls = '/Users/fabrizio/codes/gridlab-util/pythonlib/SICAM/modbus-sicam-p.xlsx'
-    data = parse_modbusdata_from_xls(sicam_xls, fill_gaps=False, invert_rw=False, register_offset=0)
-    print(data)
